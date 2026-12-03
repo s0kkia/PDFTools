@@ -30,9 +30,13 @@ class StartupSplash(QWidget):
         self.setFixedSize(760, 360)
         self.setWindowTitle("PDFTools")
         self._message = random.choice(self.MESSAGES)
+        self._phase = True
         self.message_timer = QTimer(self)
         self.message_timer.timeout.connect(self._change_message)
         self.message_timer.start(2600)
+        self.blink_timer = QTimer(self)
+        self.blink_timer.timeout.connect(self._blink)
+        self.blink_timer.start(600)
 
         screen = QApplication.primaryScreen()
         if screen:
@@ -42,6 +46,10 @@ class StartupSplash(QWidget):
     def _change_message(self):
         choices = [message for message in self.MESSAGES if message != self._message]
         self._message = random.choice(choices)
+        self.update()
+
+    def _blink(self):
+        self._phase = not self._phase
         self.update()
 
     def paintEvent(self, event):
@@ -83,5 +91,5 @@ class StartupSplash(QWidget):
         painter.setPen(QColor("#9ca7b8"))
         painter.setFont(QFont("Segoe UI", 10))
         painter.drawText(239, self.height() - 38, "Подготавливаем рабочее пространство PDFTools…")
-        paint_garland(painter, float(self.width()), 6.0, True)
+        paint_garland(painter, float(self.width()), 6.0, self._phase)
         painter.end()

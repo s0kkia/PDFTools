@@ -30,44 +30,25 @@ def _bulb(painter: QPainter, point: QPointF, color: QColor, radius: float, lit: 
     painter.drawEllipse(point, radius, radius)
 
 
-def paint_garland(painter: QPainter, width: float, top: float, lit: bool) -> None:
+def paint_garland(painter: QPainter, width: float, top: float, phase: bool) -> None:
     if width < 220:
         return
     painter.setPen(QPen(QColor("#55606f"), 1.4))
+    count = 17
     points = []
-    for index in range(13):
-        x = width * index / 12.0
-        y = top + (10.0 if index % 2 else 0.0)
+    for index in range(count):
+        x = width * index / (count - 1)
+        y = top + (8.0 if index % 2 else 0.0)
         points.append(QPointF(x, y))
     for start, end in zip(points, points[1:]):
         painter.drawLine(start, end)
     for index, point in enumerate(points):
         color = BULB_COLORS[index % len(BULB_COLORS)]
-        _bulb(painter, point, color, 3.2, lit)
+        bulb_lit = phase if index % 2 == 0 else not phase
+        _bulb(painter, point, color, 3.2, bulb_lit)
 
 
-def _spruce_branch(painter: QPainter, x: float, y: float, size: float, flip: bool) -> None:
-    direction = -1.0 if flip else 1.0
-    layers = (
-        (0.0, 1.0, QColor("#173d2a")),
-        (0.22, 0.78, QColor("#1f4d33")),
-        (0.42, 0.56, QColor("#2a5f40")),
-    )
-    for offset, scale, color in layers:
-        length = size * scale
-        polygon = QPolygonF(
-            [
-                QPointF(x, y + size * offset),
-                QPointF(x + direction * length, y + size * (offset + 0.55)),
-                QPointF(x, y + size * (offset + 0.38)),
-            ]
-        )
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(color)
-        painter.drawPolygon(polygon)
-
-
-def _tree(painter: QPainter, cx: float, base_y: float, height: float, lit: bool) -> None:
+def _tree(painter: QPainter, cx: float, base_y: float, height: float, phase: bool) -> None:
     if height < 60:
         return
     width = height * 0.62
@@ -96,7 +77,8 @@ def _tree(painter: QPainter, cx: float, base_y: float, height: float, lit: bool)
     )
     for index, (ox, oy) in enumerate(ornaments):
         color = BULB_COLORS[index % len(BULB_COLORS)]
-        _bulb(painter, QPointF(ox, oy), color, 4.0, lit)
+        bulb_lit = phase if index % 2 == 0 else not phase
+        _bulb(painter, QPointF(ox, oy), color, 4.0, bulb_lit)
 
 
 def _solar_table(painter: QPainter, cx: float, base_y: float, scale: float) -> None:
@@ -124,27 +106,6 @@ def _solar_table(painter: QPainter, cx: float, base_y: float, scale: float) -> N
         painter.setPen(Qt.NoPen)
 
 
-def _electrical_panel(painter: QPainter, x: float, y: float, width: float, height: float) -> None:
-    painter.setPen(QPen(QColor("#8892a6"), 1.4))
-    painter.setBrush(QColor("#5b6472"))
-    painter.drawRoundedRect(QRectF(x, y, width, height), 4, 4)
-    painter.setBrush(QColor("#3d4552"))
-    painter.drawRect(QRectF(x + width * 0.12, y + height * 0.14, width * 0.76, height * 0.34))
-    for row in range(3):
-        for column in range(2):
-            sx = x + width * (0.2 + column * 0.42)
-            sy = y + height * (0.18 + row * 0.09)
-            painter.setBrush(QColor("#c9ced8"))
-            painter.drawRect(QRectF(sx, sy, width * 0.16, height * 0.05))
-    painter.setPen(Qt.NoPen)
-    sign = QRectF(x + width * 0.06, y + height * 0.56, width * 0.88, height * 0.34)
-    painter.setBrush(QColor("#d9c34a"))
-    painter.drawRect(sign)
-    painter.setPen(QColor("#1a1a1a"))
-    painter.setFont(QFont("Segoe UI", max(6, int(width * 0.13)), QFont.Bold))
-    painter.drawText(sign, Qt.AlignCenter | Qt.TextWordWrap, "не влезай\nобъет")
-
-
 def _child_frost(painter: QPainter, x: float, base_y: float, scale: float) -> None:
     scale = max(0.6, min(scale, 1.3))
     body = QRectF(x - 11 * scale, base_y - 34 * scale, 22 * scale, 30 * scale)
@@ -168,37 +129,52 @@ def _child_frost(painter: QPainter, x: float, base_y: float, scale: float) -> No
     painter.drawEllipse(QPointF(x + 2 * scale, base_y - 57 * scale), 2.4 * scale, 2.4 * scale)
 
 
-def _crypto_santa(painter: QPainter, x: float, y: float, width: float, height: float) -> None:
-    painter.setPen(QPen(QColor("#7a5230"), 1.6))
-    painter.setBrush(QColor("#5a3b22"))
-    painter.drawRect(QRectF(x, y, width, height))
-    painter.setPen(QPen(QColor("#3c2715"), 1.0))
-    painter.drawLine(QPointF(x + width / 2.0, y), QPointF(x + width / 2.0, y + height))
+def _sled_with_deer(painter: QPainter, x: float, base_y: float, scale: float) -> None:
+    s = max(0.7, min(scale, 1.3))
+    bx = x - 34 * s
+    painter.setPen(QPen(QColor("#6b4420"), 3 * s))
+    for lx in (bx - 14 * s, bx - 6 * s, bx + 6 * s, bx + 14 * s):
+        painter.drawLine(QPointF(lx, base_y - 22 * s), QPointF(lx, base_y))
     painter.setPen(Qt.NoPen)
-    face = QPointF(x + width * 0.72, y + height * 0.32)
-    painter.setBrush(QColor("#f0c9a0"))
-    painter.drawEllipse(face, width * 0.13, width * 0.13)
-    painter.setBrush(QColor("#ffffff"))
-    painter.drawEllipse(QPointF(face.x(), face.y() + width * 0.1), width * 0.12, width * 0.08)
-    painter.setBrush(QColor("#c0392b"))
-    hat = QPolygonF(
+    painter.setBrush(QColor("#8a5a2b"))
+    painter.drawEllipse(QPointF(bx, base_y - 28 * s), 22 * s, 12 * s)
+    neck = QPolygonF(
         [
-            QPointF(face.x() - width * 0.15, face.y() - width * 0.05),
-            QPointF(face.x() + width * 0.15, face.y() - width * 0.05),
-            QPointF(face.x() + width * 0.02, face.y() - width * 0.28),
+            QPointF(bx + 14 * s, base_y - 30 * s),
+            QPointF(bx + 24 * s, base_y - 44 * s),
+            QPointF(bx + 30 * s, base_y - 40 * s),
+            QPointF(bx + 20 * s, base_y - 26 * s),
         ]
     )
-    painter.drawPolygon(hat)
-    coin = QPointF(x + width * 0.3, y + height * 0.68)
-    painter.setBrush(QColor("#f1c40f"))
-    painter.drawEllipse(coin, width * 0.13, width * 0.13)
-    painter.setPen(QColor("#7a5b00"))
-    painter.setFont(QFont("Segoe UI", max(6, int(width * 0.18)), QFont.Bold))
-    painter.drawText(
-        QRectF(coin.x() - width * 0.13, coin.y() - width * 0.13, width * 0.26, width * 0.26),
-        Qt.AlignCenter,
-        "₿",
-    )
+    painter.drawPolygon(neck)
+    painter.setBrush(QColor("#8a5a2b"))
+    painter.drawEllipse(QPointF(bx + 28 * s, base_y - 45 * s), 8 * s, 6 * s)
+    painter.setPen(QPen(QColor("#c9b28a"), 2 * s))
+    for dx in (-3 * s, 3 * s):
+        painter.drawLine(
+            QPointF(bx + 28 * s + dx, base_y - 49 * s),
+            QPointF(bx + 30 * s + dx * 1.4, base_y - 60 * s),
+        )
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor("#f0e6d2"))
+    painter.drawEllipse(QPointF(bx - 22 * s, base_y - 30 * s), 4 * s, 4 * s)
+
+    painter.setPen(QPen(QColor("#c0c6d0"), 2.4 * s))
+    painter.drawLine(QPointF(x, base_y - 3 * s), QPointF(x + 70 * s, base_y - 3 * s))
+    painter.drawLine(QPointF(x, base_y - 9 * s), QPointF(x + 66 * s, base_y - 9 * s))
+    painter.drawLine(QPointF(x + 70 * s, base_y - 3 * s), QPointF(x + 74 * s, base_y - 14 * s))
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor("#8b5a2b"))
+    painter.drawRoundedRect(QRectF(x + 10 * s, base_y - 22 * s, 48 * s, 12 * s), 3 * s, 3 * s)
+    painter.drawRect(QRectF(x + 10 * s, base_y - 36 * s, 6 * s, 26 * s))
+    painter.setBrush(QColor("#6b4420"))
+    painter.drawRect(QRectF(x + 34 * s, base_y - 48 * s, 4 * s, 28 * s))
+    painter.setBrush(QColor("#f2e6c9"))
+    plate = QRectF(x + 2 * s, base_y - 70 * s, 68 * s, 20 * s)
+    painter.drawRoundedRect(plate, 2 * s, 2 * s)
+    painter.setPen(QColor("#3a2a12"))
+    painter.setFont(QFont("Segoe UI", max(5, int(7 * s)), QFont.Bold))
+    painter.drawText(plate, Qt.AlignCenter, "дежневка")
 
 
 def _extension_cord(painter: QPainter, x: float, base_y: float, lit: bool) -> None:
@@ -222,20 +198,17 @@ def _extension_cord(painter: QPainter, x: float, base_y: float, lit: bool) -> No
             _bulb(painter, point, BULB_COLORS[index % len(BULB_COLORS)], 2.4, True)
 
 
-def paint_newyear(painter: QPainter, width: float, height: float, lit: bool, show_tree: bool) -> None:
+def paint_newyear(painter: QPainter, width: float, height: float, phase: bool, show_tree: bool) -> None:
     if width < 320 or height < 240:
         return
     painter.save()
-    paint_garland(painter, width, 8.0, lit)
-    _spruce_branch(painter, -10.0, -6.0, width * 0.22, False)
-    _spruce_branch(painter, width + 10.0, -6.0, width * 0.22, True)
-    _extension_cord(painter, 18.0, height - 16.0, lit)
+    paint_garland(painter, width, 8.0, phase)
+    _extension_cord(painter, 18.0, height - 16.0, phase)
     _solar_table(painter, width * 0.5, height - 10.0, width / 900.0)
-    _electrical_panel(painter, width - 92.0, height * 0.5, 76.0, 106.0)
     _child_frost(painter, width * 0.42, height - 12.0, width / 1100.0)
-    _crypto_santa(painter, 14.0, height * 0.36, 74.0, 108.0)
+    _sled_with_deer(painter, width * 0.63, height - 12.0, width / 1100.0)
     if show_tree:
-        _tree(painter, width - 96.0, height - 12.0, min(height * 0.4, 190.0), lit)
+        _tree(painter, width - 96.0, height - 12.0, min(height * 0.4, 190.0), phase)
     painter.restore()
 
 
@@ -248,9 +221,9 @@ class NewYearOverlay(QWidget):
         self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.show_tree = True
-        self._lights_on = True
+        self._phase = True
         self._timer = QTimer(self)
-        self._timer.setInterval(5000)
+        self._timer.setInterval(600)
         self._timer.timeout.connect(self._toggle_lights)
         self._timer.start()
         parent.installEventFilter(self)
@@ -258,7 +231,7 @@ class NewYearOverlay(QWidget):
         self.raise_()
 
     def _toggle_lights(self) -> None:
-        self._lights_on = not self._lights_on
+        self._phase = not self._phase
         self.update()
 
     def eventFilter(self, obj, event):
@@ -274,7 +247,7 @@ class NewYearOverlay(QWidget):
             painter,
             float(self.width()),
             float(self.height()),
-            self._lights_on,
+            self._phase,
             self.show_tree,
         )
         painter.end()
