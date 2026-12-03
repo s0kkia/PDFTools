@@ -5,6 +5,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QPainter,
+    QPainterPath,
     QPen,
     QPolygonF,
 )
@@ -46,6 +47,73 @@ def paint_garland(painter: QPainter, width: float, top: float, phase: bool) -> N
         color = BULB_COLORS[index % len(BULB_COLORS)]
         bulb_lit = phase if index % 2 == 0 else not phase
         _bulb(painter, point, color, 3.2, bulb_lit)
+
+
+def _vertical_garland(painter: QPainter, x: float, height: float, phase: bool, flip: bool) -> None:
+    if height < 220:
+        return
+    painter.setPen(QPen(QColor("#55606f"), 1.4))
+    count = max(9, int(height / 46.0))
+    points = []
+    for index in range(count):
+        y = height * index / (count - 1)
+        offset = 8.0 if index % 2 else 0.0
+        points.append(QPointF(x + (offset if flip else -offset), y))
+    for start, end in zip(points, points[1:]):
+        painter.drawLine(start, end)
+    for index, point in enumerate(points):
+        color = BULB_COLORS[index % len(BULB_COLORS)]
+        bulb_lit = phase if index % 2 == 0 else not phase
+        _bulb(painter, point, color, 3.0, bulb_lit)
+
+
+def _snow_bottom(painter: QPainter, width: float, height: float) -> None:
+    snow_top = height - 58.0
+    step = max(46.0, width / 13.0)
+    painter.setPen(Qt.NoPen)
+
+    back = QPainterPath()
+    back.moveTo(0.0, height)
+    back.lineTo(0.0, snow_top + 6.0)
+    x = 0.0
+    crest = True
+    while x < width:
+        x2 = min(x + step, width)
+        back.quadTo(x + (x2 - x) * 0.5, snow_top - (10.0 if crest else 0.0), x2, snow_top + 6.0)
+        x = x2
+        crest = not crest
+    back.lineTo(width, height)
+    back.closeSubpath()
+    painter.setBrush(QColor("#eaf2fb"))
+    painter.drawPath(back)
+
+    front = QPainterPath()
+    front.moveTo(0.0, height)
+    front.lineTo(0.0, snow_top + 34.0)
+    x = 0.0
+    crest = False
+    while x < width:
+        x2 = min(x + step * 1.35, width)
+        front.quadTo(
+            x + (x2 - x) * 0.5,
+            snow_top + 14.0 - (6.0 if crest else 0.0),
+            x2,
+            snow_top + 34.0,
+        )
+        x = x2
+        crest = not crest
+    front.lineTo(width, height)
+    front.closeSubpath()
+    painter.setBrush(QColor("#f7fbff"))
+    painter.drawPath(front)
+
+    painter.setPen(QPen(QColor("#ffffff"), 1.2))
+    for index in range(26):
+        fx = (index * 97.0 + 31.0) % width
+        fy = snow_top + 8.0 + ((index * 37.0) % 42.0)
+        radius = 1.0 + (index % 3) * 0.5
+        painter.drawLine(QPointF(fx - radius, fy), QPointF(fx + radius, fy))
+        painter.drawLine(QPointF(fx, fy - radius), QPointF(fx, fy + radius))
 
 
 def _tree(painter: QPainter, cx: float, base_y: float, height: float, phase: bool) -> None:
@@ -177,33 +245,14 @@ def _sled_with_deer(painter: QPainter, x: float, base_y: float, scale: float) ->
     painter.drawText(plate, Qt.AlignCenter, "дежневка")
 
 
-def _extension_cord(painter: QPainter, x: float, base_y: float, lit: bool) -> None:
-    painter.setPen(QPen(QColor("#2c313a"), 2.2))
-    painter.setBrush(QColor("#3a404b"))
-    painter.drawRoundedRect(QRectF(x, base_y - 16, 54, 16), 4, 4)
-    for index in range(3):
-        painter.setBrush(QColor("#1b1e24"))
-        painter.drawEllipse(QPointF(x + 10 + index * 15, base_y - 8), 2.4, 2.4)
-    painter.setPen(QPen(QColor("#8a94a6"), 2.0))
-    points = (
-        QPointF(x - 6, base_y - 10),
-        QPointF(x - 22, base_y - 26),
-        QPointF(x - 14, base_y - 44),
-        QPointF(x - 30, base_y - 60),
-    )
-    for start, end in zip(points, points[1:]):
-        painter.drawLine(start, end)
-    for index, point in enumerate(points[1:]):
-        if lit:
-            _bulb(painter, point, BULB_COLORS[index % len(BULB_COLORS)], 2.4, True)
-
-
 def paint_newyear(painter: QPainter, width: float, height: float, phase: bool, show_tree: bool) -> None:
     if width < 320 or height < 240:
         return
     painter.save()
     paint_garland(painter, width, 8.0, phase)
-    _extension_cord(painter, 18.0, height - 16.0, phase)
+    _vertical_garland(painter, 10.0, height, phase, False)
+    _vertical_garland(painter, width - 10.0, height, phase, True)
+    _snow_bottom(painter, width, height)
     _solar_table(painter, width * 0.5, height - 10.0, width / 900.0)
     _child_frost(painter, width * 0.42, height - 12.0, width / 1100.0)
     _sled_with_deer(painter, width * 0.63, height - 12.0, width / 1100.0)
