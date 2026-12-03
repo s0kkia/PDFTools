@@ -5,7 +5,7 @@ import os
 import random
 from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal, QSize, QPointF, QTimer
-from PySide6.QtGui import QPixmap, QImage, QIcon, QPainter, QColor, QFont
+from PySide6.QtGui import QPixmap, QImage, QIcon, QPainter, QColor, QFont, QTransform
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QFileDialog, QStackedWidget, QTableWidget, QTableWidgetItem,
@@ -23,11 +23,48 @@ from pdftools.services import updater
 from pdftools.services.data_paths import data_dir
 from pdftools.ui.theme import DARK_QSS
 
+_ROTATION_ROLE = int(Qt.UserRole) + 1
+
 
 def resource_path(relative_path: str) -> str:
     """Resolve bundled resources in development and PyInstaller builds."""
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
     return str(base / relative_path)
+
+
+def _vpr_path(path: Path, number: int | None = None) -> Path:
+    """Build a _ВПР output name, dropping an intermediate _фикс suffix."""
+    stem = path.stem
+    if stem.endswith("_фикс"):
+        stem = stem[: -len("_фикс")]
+    suffix = "_ВПР" if number is None else f"_ВПР_{number}"
+    return path.with_name(f"{stem}{suffix}.pdf")
+
+
+def _remove_fixed_copy(final_path: Path, source_path: Path | None = None) -> None:
+    """Remove the intermediate _фикс copy once a _ВПР file is saved."""
+    if "_ВПР" not in final_path.stem:
+        return
+    try:
+        final_resolved = final_path.resolve()
+    except OSError:
+        final_resolved = final_path
+    base = final_path.stem.split("_ВПР", 1)[0]
+    if base.endswith("_фикс"):
+        base = base[: -len("_фикс")]
+    candidates: list[Path] = []
+    if source_path is not None:
+        if source_path.stem.endswith("_фикс"):
+            candidates.append(source_path)
+    else:
+        candidates.append(final_path.with_name(f"{base}_фикс.pdf"))
+    for candidate in candidates:
+        try:
+            if candidate.resolve() == final_resolved:
+                continue
+            candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class Job(QThread):
@@ -352,6 +389,8 @@ class StampEditorDialog(QDialog):
                 self.scene.addItem(item)
 
             self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
+            if abs(zoom - 1.0) > 1e-6:
+                self.view.scale(zoom, zoom)
             self.prev_btn.setEnabled(self.page_index > 0)
             self.next_btn.setEnabled(self.page_index < self.doc.page_count - 1)
             self.page_combo.blockSignals(True)
@@ -581,11 +620,18 @@ class StampEditorDialog(QDialog):
         if not self.placements:
             QMessageBox.information(self, "Сохранение", "Сначала разместите штамп на страницах.")
             return
-        target = self.pdf_path.with_name(f"{self.pdf_path.stem}_ВПР.pdf")
+        target = _vpr_path(self.pdf_path)
         if target.exists():
-            target = self.pdf_path.with_name(f"{self.pdf_path.stem}_ВПР_2.pdf")
+            number = 2
+            while _vpr_path(self.pdf_path, number).exists():
+                number += 1
+            target = _vpr_path(self.pdf_path, number)
         try:
             self._save_to(target)
+            if getattr(self, "doc", None) is not None:
+                self.doc.close()
+                self.doc = None
+            _remove_fixed_copy(target, self.pdf_path)
             self.accept()
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка сохранения копии", str(exc))
@@ -646,6 +692,25 @@ class MainWindow(QMainWindow):
         side.addWidget(version)
         outer.addWidget(sidebar)
         content = QVBoxLayout()
+        self.update_banner = QFrame()
+        self.update_banner.setObjectName("UpdateBanner")
+        self.update_banner.setStyleSheet(
+            "QFrame#UpdateBanner { background:#1e5bd6; border-radius:6px; }"
+            "QFrame#UpdateBanner QLabel { color:#ffffff; font-weight:600; }"
+            "QFrame#UpdateBanner QPushButton { background:#ffffff; color:#1e5bd6;"
+            " font-weight:700; padding:6px 16px; border-radius:5px; }"
+        )
+        banner_layout = QHBoxLayout(self.update_banner)
+        banner_layout.setContentsMargins(14, 8, 14, 8)
+        self.update_banner_label = QLabel("")
+        self.update_banner_label.setWordWrap(True)
+        banner_layout.addWidget(self.update_banner_label, 1)
+        self.update_banner_btn = QPushButton("Обновить")
+        self.update_banner_btn.clicked.connect(self.open_update_from_banner)
+        banner_layout.addWidget(self.update_banner_btn)
+        self.update_banner.setVisible(False)
+        self.pending_release = None
+        self.setMenuWidget(self.update_banner)
         self.page_title = QLabel("Главная")
         self.page_title.setObjectName("Title")
         content.addWidget(self.page_title)
@@ -656,6 +721,8 @@ class MainWindow(QMainWindow):
         self.log.setPlaceholderText("Журнал операций")
         content.addWidget(self.log)
         outer.addLayout(content, 1)
+        from pdftools.ui.newyear import NewYearOverlay
+        self.newyear_overlay = NewYearOverlay(central)
         self.show_page("Главная")
 
     def _simple_page(self, title, description):
@@ -782,9 +849,15 @@ class MainWindow(QMainWindow):
         remove_btn.clicked.connect(self.remove_workspace_pages)
         clear_btn = QPushButton("Очистить список")
         clear_btn.clicked.connect(self.clear_pdf_workspace)
+        rotate_left = QPushButton("↶ Повернуть влево")
+        rotate_left.clicked.connect(lambda: self.rotate_workspace_pages(-90))
+        rotate_right = QPushButton("↷ Повернуть вправо")
+        rotate_right.clicked.connect(lambda: self.rotate_workspace_pages(90))
         toolbar.addWidget(add_btn)
         toolbar.addWidget(remove_btn)
         toolbar.addWidget(clear_btn)
+        toolbar.addWidget(rotate_left)
+        toolbar.addWidget(rotate_right)
         toolbar.addStretch()
         self.workspace_count = QLabel("0 страниц")
         self.workspace_count.setObjectName("Muted")
@@ -850,6 +923,23 @@ class MainWindow(QMainWindow):
         self.pdf_workspace.clear()
         self.update_workspace_count()
 
+    def rotate_workspace_pages(self, delta: int):
+        workspace = getattr(self, "pdf_workspace", None)
+        if workspace is None:
+            return
+        items = workspace.selectedItems()
+        if not items:
+            QMessageBox.information(self, "Поворот страниц", "Сначала выберите страницы для поворота.")
+            return
+        for item in items:
+            current = int(item.data(_ROTATION_ROLE) or 0)
+            item.setData(_ROTATION_ROLE, (current + delta) % 360)
+            pixmap = item.icon().pixmap(142, 184)
+            if not pixmap.isNull():
+                rotated = pixmap.transformed(QTransform().rotate(delta), Qt.SmoothTransformation)
+                item.setIcon(QIcon(rotated))
+        self.write_log(f"Повёрнуто страниц: {len(items)}")
+
     def update_workspace_count(self):
         count = self.pdf_workspace.count() if hasattr(self, "pdf_workspace") else 0
         self.workspace_count.setText(f"{count} страниц")
@@ -874,6 +964,10 @@ class MainWindow(QMainWindow):
                     if source_path not in cache:
                         cache[source_path] = fitz.open(source_path)
                     result.insert_pdf(cache[source_path], from_page=page_no, to_page=page_no)
+                    rotation = int(self.pdf_workspace.item(index).data(_ROTATION_ROLE) or 0)
+                    if rotation:
+                        page = result[len(result) - 1]
+                        page.set_rotation((page.rotation + rotation) % 360)
                 result.save(target, garbage=4, deflate=True)
             finally:
                 result.close()
@@ -971,6 +1065,10 @@ class MainWindow(QMainWindow):
         if name=="HotFix · Восстановление" and self.selected_pdf:
             self.repair_source_label.setText(str(self.selected_pdf))
         if name=="История": self.refresh_history()
+        overlay = getattr(self, "newyear_overlay", None)
+        if overlay is not None:
+            overlay.show_tree = name == "Главная"
+            overlay.update()
 
     def write_log(self, message):
         self.log.appendPlainText(message)
@@ -1019,12 +1117,13 @@ class MainWindow(QMainWindow):
         if not self.fixed_pdf or not self.fixed_pdf.exists():
             QMessageBox.warning(self,"HotFix","Нет подготовленного исправленного файла.")
             return
-        default = self.selected_pdf.with_name(f"{self.selected_pdf.stem}_fixed.pdf")
+        default = self.selected_pdf.with_name(f"{self.selected_pdf.stem}_фикс.pdf")
         out,_=QFileDialog.getSaveFileName(self,"Сохранить исправленный PDF",str(default),"PDF (*.pdf)")
         if not out:
             return
         try:
             shutil.copy2(self.fixed_pdf,out)
+            _remove_fixed_copy(Path(out), self.selected_pdf)
             self.set_selected_pdf(out)
             self.history.add("Сохранение после HotFix",str(self.fixed_pdf),out)
             self.write_log(f"Исправленный PDF сохранён: {out}")
@@ -1071,10 +1170,11 @@ class MainWindow(QMainWindow):
             if not getattr(self,"stamped_temp",None) or not self.stamped_temp.exists():
                 raise FileNotFoundError("Сначала примените штамп.")
             src=Path(self.stamp_src.text())
-            default=src.with_name(f"{src.stem}_ВПР.pdf")
+            default=_vpr_path(src)
             out,_=QFileDialog.getSaveFileName(self,"Сохранить PDF со штампом",str(default),"PDF (*.pdf)")
             if not out:return
             shutil.copy2(self.stamped_temp,out)
+            _remove_fixed_copy(Path(out), src)
             self.history.add("Штамп",str(src),out)
             self.set_selected_pdf(out)
             self.stamp_status.setText(f"Сохранено: {out}")
@@ -1141,8 +1241,6 @@ class MainWindow(QMainWindow):
                 self.history_table.setItem(row,col,QTableWidgetItem(str(value or "")))
 
     def check_auto_updates(self):
-        if not updater.auto_check_due():
-            return
         self._auto_update_worker = Job(updater.latest_release)
         self._auto_update_worker.finished_one.connect(self.on_auto_update_probe)
         self._auto_update_worker.start()
@@ -1153,8 +1251,21 @@ class MainWindow(QMainWindow):
         updater.mark_auto_check()
         latest = result.get("tag_name", "").lstrip("v")
         if updater.is_newer(latest, __version__):
-            dialog = UpdateDialog(self, automatic=True, release=result)
-            dialog.exec()
+            self.show_update_banner(result)
+
+    def show_update_banner(self, release):
+        self.pending_release = release
+        latest = release.get("tag_name", "").lstrip("v") or "неизвестной версии"
+        self.update_banner_label.setText(
+            f'Доступно обновление до {latest} - "РОСКОМНАДЗОР рекомендует обновится"'
+        )
+        self.update_banner.setVisible(True)
+
+    def open_update_from_banner(self):
+        if self.pending_release is None:
+            return
+        dialog = UpdateDialog(self, release=self.pending_release)
+        dialog.exec()
 
     def check_updates(self):
         dialog=UpdateDialog(self); dialog.exec()

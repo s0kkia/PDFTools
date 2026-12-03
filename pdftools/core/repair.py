@@ -4,6 +4,7 @@ from pathlib import Path
 from datetime import datetime
 import shutil
 import subprocess
+import tempfile
 import pymupdf as fitz
 
 
@@ -79,7 +80,11 @@ def _pypdf(src: Path, dst: Path) -> tuple[bool, str]:
 
 def repair_file(source: str | Path, output_path: str | Path | None = None) -> RepairResult:
     src = Path(source).expanduser().resolve()
-    dst = Path(output_path) if output_path else src.with_name(f"{src.stem}_fixed.pdf")
+    dst = (
+        Path(output_path)
+        if output_path
+        else Path(tempfile.mkdtemp(prefix="pdftools_repair_")) / f"{src.stem}_фикс.pdf"
+    )
     dst.parent.mkdir(parents=True, exist_ok=True)
     logs = []
     methods = [

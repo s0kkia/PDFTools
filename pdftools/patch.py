@@ -645,6 +645,7 @@ def _patch_app():
             )
             return
 
+        self.fixed_pdf = None
         self.save_fixed_btn.setEnabled(False)
         self.repair_table.setRowCount(0)
         worker = _RepairWorker(self.selected_pdf)
@@ -715,18 +716,18 @@ def _patch_app():
                 self, "Сохранение", "Сначала разместите штамп на страницах."
             )
             return
-        target = self.pdf_path.with_name(self.pdf_path.stem + "_ВПР.pdf")
+        target = app_module._vpr_path(self.pdf_path)
         if target.exists():
             number = 2
-            while self.pdf_path.with_name(
-                f"{self.pdf_path.stem}_ВПР_{number}.pdf"
-            ).exists():
+            while app_module._vpr_path(self.pdf_path, number).exists():
                 number += 1
-            target = self.pdf_path.with_name(
-                f"{self.pdf_path.stem}_ВПР_{number}.pdf"
-            )
+            target = app_module._vpr_path(self.pdf_path, number)
         try:
             self._save_to(target)
+            if getattr(self, "doc", None) is not None:
+                self.doc.close()
+                self.doc = None
+            app_module._remove_fixed_copy(target, self.pdf_path)
             self.saved_path = target
             self.accept()
         except Exception as exc:  # noqa: BLE001 - shown in the dialog
@@ -928,6 +929,7 @@ def _patch_app():
                                 (str(Path(path).resolve()), page_no),
                             )
                             item.setToolTip(str(Path(path).resolve()))
+                            item.setData(app_module._ROTATION_ROLE, 0)
                             item.setFlags(
                                 item.flags()
                                 | Qt.ItemIsDragEnabled
@@ -982,6 +984,12 @@ def _patch_app():
                         from_page=page_no,
                         to_page=page_no,
                     )
+                    rotation = int(
+                        workspace.item(index).data(app_module._ROTATION_ROLE) or 0
+                    )
+                    if rotation:
+                        page = result[len(result) - 1]
+                        page.set_rotation((page.rotation + rotation) % 360)
                     _pump()
                 result.save(target, garbage=4, deflate=True)
 
