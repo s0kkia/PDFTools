@@ -821,7 +821,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "doc_list"):
             return 0
         existing = {entry["source"] for entry in self.documents} | {entry["path"] for entry in self.documents}
-        added = 0
+        added = []
         for raw_path in paths:
             try:
                 resolved = Path(raw_path).expanduser().resolve()
@@ -843,13 +843,12 @@ class MainWindow(QMainWindow):
             }
             self.documents.append(entry)
             self._append_document_row(entry)
-            added += 1
+            added.append(entry)
         if added:
             self._update_document_count()
-            if self._active_doc_id is None:
-                self._set_active_doc(self.documents[0])
-            self.write_log(f"Добавлено документов: {added}")
-        return added
+            self._set_active_doc(added[0])
+            self.write_log(f"Добавлено документов: {len(added)}")
+        return len(added)
 
     def _append_document_row(self, entry):
         row = self.doc_list.rowCount()
@@ -908,33 +907,110 @@ class MainWindow(QMainWindow):
                 return entry
         return None
 
+    def _selected_row_entry(self):
+        if not hasattr(self, "doc_list"):
+            return None
+        selected = self.doc_list.selectedItems()
+        if selected:
+            row = selected[0].row()
+        else:
+            row = self.doc_list.currentRow()
+        if row < 0:
+            return None
+        item = self.doc_list.item(row, 0)
+        if item is None:
+            return None
+        return self._doc_by_id(item.data(Qt.UserRole))
+
+    def _sync_repair_document_selector(self):
+        combo = getattr(self, "repair_doc_combo", None)
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        combo.clear()
+        current_index = -1
+        for index, entry in enumerate(self.documents):
+            combo.addItem(Path(entry["source"]).name, entry["id"])
+            combo.setItemData(index, entry["source"], Qt.ToolTipRole)
+            if entry["id"] == self._active_doc_id:
+                current_index = index
+        if current_index >= 0:
+            combo.setCurrentIndex(current_index)
+        combo.setEnabled(bool(self.documents))
+        combo.blockSignals(False)
+
+    def on_repair_document_changed(self, index):
+        if index < 0:
+            return
+        entry = self._doc_by_id(self.repair_doc_combo.itemData(index))
+        if entry is None:
+            return
+        self._set_active_doc(entry)
+        self.write_log(f"Выбран документ: {self.selected_pdf}")
+
+    def _ensure_active_document(self):
+        entry = self._selected_row_entry() or self._active_doc()
+        if entry is None and self.documents:
+            entry = self.documents[0]
+        if entry is None:
+            self._active_doc_id = None
+            if self.selected_pdf is None:
+                if hasattr(self, "repair_source_label"):
+                    self.repair_source_label.setText("Основной документ будет взят с главной страницы.")
+            elif hasattr(self, "repair_source_label"):
+                self.repair_source_label.setText(str(self.selected_pdf))
+            self._sync_repair_document_selector()
+            return None
+        if self._active_doc_id != entry["id"]:
+            self._active_doc_id = entry["id"]
+            self._reset_repair_result()
+        self.selected_pdf = Path(entry["path"])
+        row = self._row_for_doc_id(entry["id"])
+        if row is not None:
+            selection = self.doc_list.selectionModel()
+            selected_rows = {item.row() for item in selection.selectedRows()} if selection is not None else set()
+            if selected_rows != {row}:
+                self.doc_list.blockSignals(True)
+                self.doc_list.selectRow(row)
+                self.doc_list.blockSignals(False)
+        if hasattr(self, "selected_pdf_label"):
+            self.selected_pdf_label.setText(str(self.selected_pdf))
+        if hasattr(self, "repair_source_label"):
+            self.repair_source_label.setText(str(self.selected_pdf))
+        self._sync_repair_document_selector()
+        return entry
+
+    def _reset_repair_result(self):
+        self.fixed_pdf = None
+        if hasattr(self, "repair_table"):
+            self.repair_table.setRowCount(0)
+        if hasattr(self, "save_fixed_btn"):
+            self.save_fixed_btn.setEnabled(False)
+
     def _set_active_doc(self, entry):
+        changed = self._active_doc_id != entry["id"]
         self._active_doc_id = entry["id"]
         self.selected_pdf = Path(entry["path"])
+        if changed:
+            self._reset_repair_result()
         self._update_selected_pdf_widgets()
         row = self._row_for_doc_id(entry["id"])
         if row is not None:
-            self.doc_list.blockSignals(True)
-            self.doc_list.selectRow(row)
-            self.doc_list.blockSignals(False)
+            selection = self.doc_list.selectionModel()
+            selected_rows = {item.row() for item in selection.selectedRows()} if selection is not None else set()
+            if selected_rows != {row}:
+                self.doc_list.blockSignals(True)
+                self.doc_list.selectRow(row)
+                self.doc_list.blockSignals(False)
+        if hasattr(self, "repair_source_label"):
+            self.repair_source_label.setText(str(self.selected_pdf))
+        self._sync_repair_document_selector()
 
     def on_document_selection_changed(self):
-        row = self.doc_list.currentRow()
-        if row < 0:
-            selected = self.doc_list.selectedItems()
-            if selected:
-                row = selected[0].row()
-        if row < 0:
-            return
-        item = self.doc_list.item(row, 0)
-        if item is None:
-            return
-        entry = self._doc_by_id(item.data(Qt.UserRole))
+        entry = self._selected_row_entry()
         if entry is None:
             return
-        self._active_doc_id = entry["id"]
-        self.selected_pdf = Path(entry["path"])
-        self._update_selected_pdf_widgets()
+        self._set_active_doc(entry)
         self.write_log(f"Выбран документ: {self.selected_pdf}")
 
     def _update_selected_pdf_widgets(self):
@@ -959,13 +1035,7 @@ class MainWindow(QMainWindow):
         target = str(Path(path).expanduser().resolve())
         for entry in self.documents:
             if target in (entry["source"], entry["path"]):
-                if self._active_doc_id != entry["id"]:
-                    row = self._row_for_doc_id(entry["id"])
-                    self._active_doc_id = entry["id"]
-                    if row is not None:
-                        self.doc_list.blockSignals(True)
-                        self.doc_list.selectRow(row)
-                        self.doc_list.blockSignals(False)
+                self._set_active_doc(entry)
                 return entry
         return None
 
@@ -982,11 +1052,17 @@ class MainWindow(QMainWindow):
         else:
             self.selected_pdf = resolved
             self._update_selected_pdf_widgets()
+            if hasattr(self, "repair_source_label"):
+                self.repair_source_label.setText(str(self.selected_pdf))
+            self._sync_repair_document_selector()
 
     def set_selected_pdf(self, path):
         self.selected_pdf = Path(path).expanduser().resolve()
         self._update_selected_pdf_widgets()
         self._sync_selection_to_path(self.selected_pdf)
+        if hasattr(self, "repair_source_label"):
+            self.repair_source_label.setText(str(self.selected_pdf))
+        self._sync_repair_document_selector()
         self.write_log(f"Выбран документ: {self.selected_pdf}")
 
     def clear_main_documents(self):
@@ -1002,6 +1078,9 @@ class MainWindow(QMainWindow):
             self.save_fixed_btn.setEnabled(False)
         if hasattr(self, "selected_pdf_label"):
             self.selected_pdf_label.setText("Документ не выбран")
+        if hasattr(self, "repair_source_label"):
+            self.repair_source_label.setText("Основной документ будет взят с главной страницы.")
+        self._sync_repair_document_selector()
         self._update_document_count()
         self.write_log("Список документов очищен")
 
@@ -1012,9 +1091,11 @@ class MainWindow(QMainWindow):
         self.write_log("Выбор документа очищен")
 
     def open_hotfix_for_selected(self):
+        self._ensure_active_document()
         self.open_selected_page("HotFix · Восстановление")
 
     def open_selected_page(self, name):
+        self._ensure_active_document()
         if not self.selected_pdf or not self.selected_pdf.exists():
             QMessageBox.information(self, "PDFTools", "Сначала выберите PDF на главной странице.")
             self.show_page("Главная")
@@ -1023,6 +1104,14 @@ class MainWindow(QMainWindow):
 
     def _repair_page(self):
         p=QWidget(); l=QVBoxLayout(p)
+        picker = QHBoxLayout()
+        picker.addWidget(QLabel("Документ:"))
+        self.repair_doc_combo = QComboBox()
+        self.repair_doc_combo.setEnabled(False)
+        self.repair_doc_combo.setMinimumContentsLength(24)
+        self.repair_doc_combo.currentIndexChanged.connect(self.on_repair_document_changed)
+        picker.addWidget(self.repair_doc_combo, 1)
+        l.addLayout(picker)
         self.repair_source_label = QLabel("Основной документ будет взят с главной страницы.")
         self.repair_source_label.setWordWrap(True)
         l.addWidget(self.repair_source_label)
@@ -1275,6 +1364,7 @@ class MainWindow(QMainWindow):
     def show_page(self, name):
         names=list(self.pages.keys()); idx=names.index(name)
         self.stack.setCurrentIndex(idx); self.page_title.setText(name)
+        self._ensure_active_document()
         if name == "Обработка PDF" and self.selected_pdf and self.selected_pdf.is_file():
             existing = {self.pdf_workspace.item(i).data(Qt.UserRole)[0] for i in range(self.pdf_workspace.count())}
             if str(self.selected_pdf) not in existing:
@@ -1284,8 +1374,12 @@ class MainWindow(QMainWindow):
                 widget = getattr(self, attr, None)
                 if widget is not None and (attr != "compare_a" or not widget.text()):
                     widget.setText(str(self.selected_pdf))
-        if name=="HotFix · Восстановление" and self.selected_pdf:
-            self.repair_source_label.setText(str(self.selected_pdf))
+        if name=="HotFix · Восстановление":
+            if self.selected_pdf:
+                self.repair_source_label.setText(str(self.selected_pdf))
+            else:
+                self.repair_source_label.setText("Основной документ будет взят с главной страницы.")
+            self._sync_repair_document_selector()
         if name=="История": self.refresh_history()
         overlay = getattr(self, "newyear_overlay", None)
         if overlay is not None:
@@ -1345,11 +1439,13 @@ class MainWindow(QMainWindow):
             return
         if not out.lower().endswith(".pdf"):
             out += ".pdf"
+        fixed_path = self.fixed_pdf
         try:
-            shutil.copy2(self.fixed_pdf,out)
+            shutil.copy2(fixed_path,out)
             _remove_fixed_copy(Path(out), self.selected_pdf)
             self._complete_document_step(out, "hotfix")
-            self.history.add("Сохранение после HotFix",str(self.fixed_pdf),out)
+            self._reset_repair_result()
+            self.history.add("Сохранение после HotFix",str(fixed_path),out)
             self.write_log(f"Исправленный PDF сохранён: {out}")
             self.show_page("Главная")
             QMessageBox.information(self,"PDFTools","Исправленный документ сохранён. Возврат на главную страницу.")

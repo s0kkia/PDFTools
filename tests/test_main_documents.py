@@ -57,11 +57,39 @@ def test_documents_queue_add_select_hotfix_stamp_and_clear(qapp, tmp_path, monke
     window.choose_main_folder()
     assert len(window.documents) == 3
     assert window._find_document_by_path(d) is not None
+    assert window.selected_pdf == d.resolve()
+    assert window.doc_list.currentRow() == 2
 
     # Selecting a document by row updates the active PDF.
     window.doc_list.selectRow(1)
     qapp.processEvents()
     assert window.selected_pdf == b.resolve()
+
+    # The main-page selection must be shown on the HotFix page (path label + picker).
+    window.open_hotfix_for_selected()
+    qapp.processEvents()
+    assert window.stack.currentWidget() is window.pages["HotFix · Восстановление"]
+    assert window.repair_source_label.text() == str(b.resolve())
+    assert window.repair_doc_combo.count() == 3
+    assert window.repair_doc_combo.currentText() == "b.pdf"
+    assert window.repair_doc_combo.currentData() == window._active_doc_id
+
+    # The picker on the HotFix page also switches the active document.
+    window.repair_doc_combo.setCurrentIndex(0)
+    qapp.processEvents()
+    assert window.selected_pdf == a.resolve()
+    assert window.doc_list.currentRow() == 0
+    window.repair_doc_combo.setCurrentIndex(1)
+    qapp.processEvents()
+    assert window.selected_pdf == b.resolve()
+    assert window.repair_source_label.text() == str(b.resolve())
+
+    # Even if selected_pdf was lost, opening HotFix restores it from the list.
+    window.selected_pdf = None
+    window.show_page("HotFix · Восстановление")
+    qapp.processEvents()
+    assert window.selected_pdf == b.resolve()
+    assert window.repair_source_label.text() == str(b.resolve())
 
     # HotFix save: mark checkmark, update path and return to the main page.
     fixed = tmp_path / "b_fixed_tmp.pdf"
@@ -105,6 +133,10 @@ def test_documents_queue_add_select_hotfix_stamp_and_clear(qapp, tmp_path, monke
     window.doc_list.selectRow(0)
     qapp.processEvents()
     assert window.selected_pdf == a.resolve()
+    # Switching the active document discards the previous pending repair result.
+    assert window.fixed_pdf is None
+    assert not window.save_fixed_btn.isEnabled()
+    assert window.repair_table.rowCount() == 0
 
     class CancelledStampDialog:
         def __init__(self, parent, pdf_path):
