@@ -32,11 +32,36 @@ def resource_path(relative_path: str) -> str:
     return str(base / relative_path)
 
 
+def _strip_fixed_suffix(stem: str) -> str:
+    marker = "_фикс"
+    index = stem.rfind(marker)
+    if index != -1:
+        tail = stem[index + len(marker):]
+        if tail == "" or (tail.startswith("_") and tail[1:].isdigit()):
+            return stem[:index]
+    return stem
+
+
+def _fixed_path(path: Path, number: int | None = None) -> Path:
+    """Build a _фикс output name."""
+    stem = _strip_fixed_suffix(path.stem)
+    suffix = "_фикс" if number is None else f"_фикс_{number}"
+    return path.with_name(f"{stem}{suffix}.pdf")
+
+
+def _next_fixed_path(path: Path) -> Path:
+    target = _fixed_path(path)
+    if target.exists():
+        number = 2
+        while _fixed_path(path, number).exists():
+            number += 1
+        target = _fixed_path(path, number)
+    return target
+
+
 def _vpr_path(path: Path, number: int | None = None) -> Path:
     """Build a _ВПР output name, dropping an intermediate _фикс suffix."""
-    stem = path.stem
-    if stem.endswith("_фикс"):
-        stem = stem[: -len("_фикс")]
+    stem = _strip_fixed_suffix(path.stem)
     suffix = "_ВПР" if number is None else f"_ВПР_{number}"
     return path.with_name(f"{stem}{suffix}.pdf")
 
@@ -49,12 +74,10 @@ def _remove_fixed_copy(final_path: Path, source_path: Path | None = None) -> Non
         final_resolved = final_path.resolve()
     except OSError:
         final_resolved = final_path
-    base = final_path.stem.split("_ВПР", 1)[0]
-    if base.endswith("_фикс"):
-        base = base[: -len("_фикс")]
+    base = _strip_fixed_suffix(final_path.stem.split("_ВПР", 1)[0])
     candidates: list[Path] = []
     if source_path is not None:
-        if source_path.stem.endswith("_фикс"):
+        if _strip_fixed_suffix(source_path.stem) != source_path.stem:
             candidates.append(source_path)
     else:
         candidates.append(final_path.with_name(f"{base}_фикс.pdf"))
@@ -986,6 +1009,8 @@ class MainWindow(QMainWindow):
             self.repair_table.setRowCount(0)
         if hasattr(self, "save_fixed_btn"):
             self.save_fixed_btn.setEnabled(False)
+        if hasattr(self, "save_fixed_as_btn"):
+            self.save_fixed_as_btn.setEnabled(False)
 
     def _set_active_doc(self, entry):
         changed = self._active_doc_id != entry["id"]
@@ -1076,6 +1101,8 @@ class MainWindow(QMainWindow):
         self.fixed_pdf = None
         if hasattr(self, "save_fixed_btn"):
             self.save_fixed_btn.setEnabled(False)
+        if hasattr(self, "save_fixed_as_btn"):
+            self.save_fixed_as_btn.setEnabled(False)
         if hasattr(self, "selected_pdf_label"):
             self.selected_pdf_label.setText("Документ не выбран")
         if hasattr(self, "repair_source_label"):
@@ -1121,10 +1148,14 @@ class MainWindow(QMainWindow):
         row=QHBoxLayout()
         add=QPushButton("Выбрать другой PDF"); add.clicked.connect(self.choose_repair_pdf)
         start=QPushButton("Начать HotFix"); start.setObjectName("Primary"); start.clicked.connect(self.run_repair)
+        self.save_fixed_as_btn=QPushButton("Сохранить как…")
+        self.save_fixed_as_btn.setEnabled(False)
+        self.save_fixed_as_btn.clicked.connect(self.save_fixed_as)
         self.save_fixed_btn=QPushButton("Сохранить исправленный PDF")
         self.save_fixed_btn.setEnabled(False)
+        self.save_fixed_btn.setToolTip("Сохранит копию с суффиксом _фикс рядом с исходным файлом")
         self.save_fixed_btn.clicked.connect(self.save_fixed_pdf)
-        row.addWidget(add); row.addStretch(); row.addWidget(start); row.addWidget(self.save_fixed_btn); l.addLayout(row)
+        row.addWidget(add); row.addStretch(); row.addWidget(start); row.addWidget(self.save_fixed_as_btn); row.addWidget(self.save_fixed_btn); l.addLayout(row)
         return p
 
     def choose_repair_pdf(self):
@@ -1412,6 +1443,8 @@ class MainWindow(QMainWindow):
             return
         self.fixed_pdf = None
         self.save_fixed_btn.setEnabled(False)
+        if hasattr(self, "save_fixed_as_btn"):
+            self.save_fixed_as_btn.setEnabled(False)
         self.repair_table.setRowCount(0)
         try:
             result=repair_file(self.selected_pdf)
@@ -1423,32 +1456,47 @@ class MainWindow(QMainWindow):
             if result.ok and result.out_path:
                 self.fixed_pdf = Path(result.out_path)
                 self.save_fixed_btn.setEnabled(True)
-                QMessageBox.information(self,"HotFix","Восстановление завершено. Теперь нажмите «Сохранить исправленный PDF».")
+                if hasattr(self, "save_fixed_as_btn"):
+                    self.save_fixed_as_btn.setEnabled(True)
+                QMessageBox.information(self,"HotFix","Восстановление завершено. Нажмите «Сохранить исправленный PDF» — файл сохранится рядом с исходным, после чего откроется главная страница.")
             else:
                 QMessageBox.warning(self,"HotFix","Не удалось восстановить документ. Подробности находятся в журнале.")
         except Exception as exc:
             QMessageBox.critical(self,"HotFix",str(exc))
 
+    def _save_fixed_to(self, out):
+        fixed_path = self.fixed_pdf
+        out = Path(out).expanduser()
+        if out.suffix.lower() != ".pdf":
+            out = Path(str(out) + ".pdf")
+        out = out.resolve()
+        shutil.copy2(fixed_path, out)
+        _remove_fixed_copy(out, self.selected_pdf)
+        self._complete_document_step(out, "hotfix")
+        self._reset_repair_result()
+        self.history.add("Сохранение после HotFix", str(fixed_path), str(out))
+        self.write_log(f"Исправленный PDF сохранён: {out}")
+        self.show_page("Главная")
+
     def save_fixed_pdf(self):
         if not self.fixed_pdf or not self.fixed_pdf.exists():
             QMessageBox.warning(self,"HotFix","Нет подготовленного исправленного файла.")
             return
-        default = self.selected_pdf.with_name(f"{self.selected_pdf.stem}_фикс.pdf")
-        out,_=QFileDialog.getSaveFileName(self,"Сохранить исправленный PDF",str(default),"PDF (*.pdf)")
+        try:
+            self._save_fixed_to(_next_fixed_path(self.selected_pdf))
+        except Exception as exc:
+            QMessageBox.critical(self,"Ошибка сохранения",str(exc))
+
+    def save_fixed_as(self):
+        if not self.fixed_pdf or not self.fixed_pdf.exists():
+            QMessageBox.warning(self,"HotFix","Нет подготовленного исправленного файла.")
+            return
+        default = _fixed_path(self.selected_pdf)
+        out,_=QFileDialog.getSaveFileName(self,"Сохранить исправленный PDF как…",str(default),"PDF (*.pdf)")
         if not out:
             return
-        if not out.lower().endswith(".pdf"):
-            out += ".pdf"
-        fixed_path = self.fixed_pdf
         try:
-            shutil.copy2(fixed_path,out)
-            _remove_fixed_copy(Path(out), self.selected_pdf)
-            self._complete_document_step(out, "hotfix")
-            self._reset_repair_result()
-            self.history.add("Сохранение после HotFix",str(fixed_path),out)
-            self.write_log(f"Исправленный PDF сохранён: {out}")
-            self.show_page("Главная")
-            QMessageBox.information(self,"PDFTools","Исправленный документ сохранён. Возврат на главную страницу.")
+            self._save_fixed_to(out)
         except Exception as exc:
             QMessageBox.critical(self,"Ошибка сохранения",str(exc))
 

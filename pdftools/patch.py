@@ -650,6 +650,8 @@ def _patch_app():
 
         self.fixed_pdf = None
         self.save_fixed_btn.setEnabled(False)
+        if hasattr(self, "save_fixed_as_btn"):
+            self.save_fixed_as_btn.setEnabled(False)
         self.repair_table.setRowCount(0)
         worker = _RepairWorker(self.selected_pdf)
         self._repair_worker = worker
@@ -692,9 +694,11 @@ def _patch_app():
             if result.ok and result.out_path:
                 self.fixed_pdf = Path(result.out_path)
                 self.save_fixed_btn.setEnabled(True)
+                if hasattr(self, "save_fixed_as_btn"):
+                    self.save_fixed_as_btn.setEnabled(True)
                 QMessageBox.information(
                     self, "HotFix",
-                    "Восстановление завершено. Теперь нажмите «Сохранить исправленный PDF».",
+                    "Восстановление завершено. Нажмите «Сохранить исправленный PDF» — файл сохранится рядом с исходным, после чего откроется главная страница.",
                 )
             else:
                 QMessageBox.warning(
