@@ -12,6 +12,8 @@ from pdftools.ui.newyear import paint_garland
 class StartupSplash(QWidget):
     """Лёгкая заставка PDFTools без Tcl/Tk и внешних изображений."""
 
+    MESSAGE_HOLD_MS = 3000
+
     MESSAGES = [
         "Не торопи меня, щас загружусь…",
         "Солтех спещит на помощь.... ща как все починим... в следущем году",
@@ -32,8 +34,9 @@ class StartupSplash(QWidget):
         self._message = random.choice(self.MESSAGES)
         self._phase = True
         self.message_timer = QTimer(self)
+        self.message_timer.setTimerType(Qt.PreciseTimer)
         self.message_timer.timeout.connect(self._change_message)
-        self.message_timer.start(2600)
+        self.message_timer.start(self.MESSAGE_HOLD_MS)
         self.blink_timer = QTimer(self)
         self.blink_timer.timeout.connect(self._blink)
         self.blink_timer.start(600)

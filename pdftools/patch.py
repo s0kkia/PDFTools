@@ -43,6 +43,8 @@ UPDATE_CONFIRM_NOTE = (
 
 
 class BusyPlaque(QFrame):
+    MESSAGE_HOLD_MS = 3000
+
     MESSAGES = (
         "Ну я думаю… вроде.",
         "Секунду. Почти.",
@@ -137,7 +139,8 @@ class BusyPlaque(QFrame):
 
         self._last_message = -1
         self._timer = QTimer(self)
-        self._timer.setInterval(1100)
+        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.setInterval(self.MESSAGE_HOLD_MS)
         self._timer.timeout.connect(self._rotate)
 
         if parent is not None:
