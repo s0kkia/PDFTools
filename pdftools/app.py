@@ -652,6 +652,9 @@ class MainWindow(QMainWindow):
         self.job = None
         self.selected_pdf: Path | None = None
         self.fixed_pdf: Path | None = None
+        self.documents: list[dict] = []
+        self._doc_seq = 0
+        self._active_doc_id: int | None = None
         self._build()
 
     def _build(self):
@@ -742,43 +745,203 @@ class MainWindow(QMainWindow):
         welcome = QLabel("Рабочее пространство для PDF-документов")
         welcome.setStyleSheet("font-size:17pt;font-weight:600;")
         l.addWidget(welcome)
-        l.addWidget(QLabel("1. Выберите документ.  2. При необходимости восстановите его через HotFix.  3. Перейдите к штампу или водяному знаку."))
-        file_group = QGroupBox("Текущий документ")
+        hint = QLabel("1. Добавьте один или несколько PDF или папку с документами.  2. Выделите документ в списке.  3. Выполните HotFix или Печать.")
+        hint.setWordWrap(True)
+        l.addWidget(hint)
+
+        file_group = QGroupBox("Документы")
         fg = QVBoxLayout(file_group)
+        actions = QHBoxLayout()
+        choose = QPushButton("Добавить PDF")
+        choose.setObjectName("Primary")
+        choose.clicked.connect(self.choose_main_pdfs)
+        add_folder = QPushButton("Добавить папку")
+        add_folder.clicked.connect(self.choose_main_folder)
+        clear = QPushButton("Очистить список")
+        clear.clicked.connect(self.clear_main_documents)
+        actions.addWidget(choose); actions.addWidget(add_folder); actions.addWidget(clear)
+        actions.addStretch()
+        self.doc_count_label = QLabel("Документов: 0")
+        self.doc_count_label.setObjectName("Muted")
+        actions.addWidget(self.doc_count_label)
+        fg.addLayout(actions)
+
+        self.doc_list = QTableWidget(0, 3)
+        self.doc_list.setHorizontalHeaderLabels(["Документ", "HotFix", "Печать"])
+        self.doc_list.verticalHeader().setVisible(False)
+        self.doc_list.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.doc_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.doc_list.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.doc_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.doc_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.doc_list.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.doc_list.setMinimumHeight(200)
+        self.doc_list.itemSelectionChanged.connect(self.on_document_selection_changed)
+        fg.addWidget(self.doc_list, 1)
+
         self.selected_pdf_label = QLabel("Документ не выбран")
         self.selected_pdf_label.setWordWrap(True)
         fg.addWidget(self.selected_pdf_label)
-        actions = QHBoxLayout()
-        choose = QPushButton("Добавить / выбрать PDF")
-        choose.setObjectName("Primary")
-        choose.clicked.connect(self.choose_main_pdf)
-        clear = QPushButton("Очистить выбор")
-        clear.clicked.connect(self.clear_main_pdf)
-        actions.addWidget(choose); actions.addWidget(clear); actions.addStretch()
-        fg.addLayout(actions)
-        l.addWidget(file_group)
+        l.addWidget(file_group, 1)
+
         row = QHBoxLayout()
-        for title, desc, target in [
-            ("HotFix", "Восстановить выбранный PDF", "HotFix · Восстановление"),
-            ("Штамп", "Поставить подпись или печать", "Штамп"),
+        for title, desc, action in [
+            ("HotFix", "Восстановить выделенный PDF", self.open_hotfix_for_selected),
+            ("Печать", "Поставить подпись или печать", self.open_stamp_editor),
         ]:
             box = QGroupBox(title); v = QVBoxLayout(box); v.addWidget(QLabel(desc))
-            b = QPushButton("Перейти")
-            b.clicked.connect(lambda checked=False, n=target: self.open_selected_page(n))
+            b = QPushButton(title)
+            b.clicked.connect(action)
             v.addWidget(b); row.addWidget(box)
         l.addLayout(row)
-        l.addStretch()
         return p
 
     def choose_main_pdf(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Выбрать основной PDF", "", "PDF (*.pdf)")
-        if path:
-            self.set_selected_pdf(path)
+        self.choose_main_pdfs()
 
-    def set_selected_pdf(self, path):
-        self.selected_pdf = Path(path).expanduser().resolve()
+    def choose_main_pdfs(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Выбрать PDF-документы", "", "PDF (*.pdf)")
+        if paths:
+            self.add_documents(paths)
+
+    def choose_main_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Выбрать папку с PDF-документами")
+        if not folder:
+            return
+        paths = sorted(
+            (str(path) for path in Path(folder).rglob("*") if path.is_file() and path.suffix.lower() == ".pdf"),
+            key=str.lower,
+        )
+        if not paths:
+            QMessageBox.information(self, "PDFTools", "В выбранной папке не найдено PDF-документов.")
+            return
+        self.add_documents(paths)
+
+    def add_documents(self, paths):
+        if not hasattr(self, "doc_list"):
+            return 0
+        existing = {entry["source"] for entry in self.documents} | {entry["path"] for entry in self.documents}
+        added = 0
+        for raw_path in paths:
+            try:
+                resolved = Path(raw_path).expanduser().resolve()
+            except OSError:
+                continue
+            if resolved.suffix.lower() != ".pdf" or not resolved.is_file():
+                continue
+            key = str(resolved)
+            if key in existing:
+                continue
+            existing.add(key)
+            self._doc_seq += 1
+            entry = {
+                "id": self._doc_seq,
+                "source": key,
+                "path": key,
+                "hotfix": False,
+                "stamp": False,
+            }
+            self.documents.append(entry)
+            self._append_document_row(entry)
+            added += 1
+        if added:
+            self._update_document_count()
+            if self._active_doc_id is None:
+                self._set_active_doc(self.documents[0])
+            self.write_log(f"Добавлено документов: {added}")
+        return added
+
+    def _append_document_row(self, entry):
+        row = self.doc_list.rowCount()
+        self.doc_list.insertRow(row)
+        name_item = QTableWidgetItem(Path(entry["source"]).name)
+        name_item.setData(Qt.UserRole, entry["id"])
+        name_item.setToolTip(f"Исходный файл: {entry['source']}\nТекущий файл: {entry['path']}")
+        self.doc_list.setItem(row, 0, name_item)
+        for column, field in ((1, "hotfix"), (2, "stamp")):
+            check_item = QTableWidgetItem("✓" if entry[field] else "")
+            check_item.setTextAlignment(Qt.AlignCenter)
+            check_item.setForeground(QColor("#4caf50"))
+            self.doc_list.setItem(row, column, check_item)
+
+    def _refresh_document_row(self, entry):
+        row = self._row_for_doc_id(entry["id"])
+        if row is None:
+            return
+        name_item = self.doc_list.item(row, 0)
+        if name_item is not None:
+            name_item.setText(Path(entry["source"]).name)
+            name_item.setToolTip(f"Исходный файл: {entry['source']}\nТекущий файл: {entry['path']}")
+        for column, field in ((1, "hotfix"), (2, "stamp")):
+            check_item = self.doc_list.item(row, column)
+            if check_item is not None:
+                check_item.setText("✓" if entry[field] else "")
+
+    def _update_document_count(self):
+        if hasattr(self, "doc_count_label"):
+            self.doc_count_label.setText(f"Документов: {len(self.documents)}")
+
+    def _row_for_doc_id(self, doc_id):
+        if not hasattr(self, "doc_list"):
+            return None
+        for row in range(self.doc_list.rowCount()):
+            item = self.doc_list.item(row, 0)
+            if item is not None and item.data(Qt.UserRole) == doc_id:
+                return row
+        return None
+
+    def _doc_by_id(self, doc_id):
+        for entry in self.documents:
+            if entry["id"] == doc_id:
+                return entry
+        return None
+
+    def _active_doc(self):
+        if self._active_doc_id is None:
+            return None
+        return self._doc_by_id(self._active_doc_id)
+
+    def _find_document_by_path(self, path):
+        target = str(Path(path).expanduser().resolve())
+        for entry in self.documents:
+            if target in (entry["source"], entry["path"]):
+                return entry
+        return None
+
+    def _set_active_doc(self, entry):
+        self._active_doc_id = entry["id"]
+        self.selected_pdf = Path(entry["path"])
+        self._update_selected_pdf_widgets()
+        row = self._row_for_doc_id(entry["id"])
+        if row is not None:
+            self.doc_list.blockSignals(True)
+            self.doc_list.selectRow(row)
+            self.doc_list.blockSignals(False)
+
+    def on_document_selection_changed(self):
+        row = self.doc_list.currentRow()
+        if row < 0:
+            selected = self.doc_list.selectedItems()
+            if selected:
+                row = selected[0].row()
+        if row < 0:
+            return
+        item = self.doc_list.item(row, 0)
+        if item is None:
+            return
+        entry = self._doc_by_id(item.data(Qt.UserRole))
+        if entry is None:
+            return
+        self._active_doc_id = entry["id"]
+        self.selected_pdf = Path(entry["path"])
+        self._update_selected_pdf_widgets()
+        self.write_log(f"Выбран документ: {self.selected_pdf}")
+
+    def _update_selected_pdf_widgets(self):
         if hasattr(self, "selected_pdf_label"):
-            self.selected_pdf_label.setText(str(self.selected_pdf))
+            self.selected_pdf_label.setText(str(self.selected_pdf) if self.selected_pdf else "Документ не выбран")
+        if not self.selected_pdf:
+            return
         if hasattr(self, "stamp_src"):
             self.stamp_src.setText(str(self.selected_pdf))
         if hasattr(self, "watermark_src"):
@@ -791,13 +954,65 @@ class MainWindow(QMainWindow):
             self.meta_src.setText(str(self.selected_pdf))
         if hasattr(self, "extract_src"):
             self.extract_src.setText(str(self.selected_pdf))
+
+    def _sync_selection_to_path(self, path):
+        target = str(Path(path).expanduser().resolve())
+        for entry in self.documents:
+            if target in (entry["source"], entry["path"]):
+                if self._active_doc_id != entry["id"]:
+                    row = self._row_for_doc_id(entry["id"])
+                    self._active_doc_id = entry["id"]
+                    if row is not None:
+                        self.doc_list.blockSignals(True)
+                        self.doc_list.selectRow(row)
+                        self.doc_list.blockSignals(False)
+                return entry
+        return None
+
+    def _complete_document_step(self, out_path, field):
+        resolved = Path(out_path).expanduser().resolve()
+        entry = self._active_doc()
+        if entry is None and self.selected_pdf:
+            entry = self._find_document_by_path(self.selected_pdf)
+        if entry is not None:
+            entry["path"] = str(resolved)
+            entry[field] = True
+            self._refresh_document_row(entry)
+            self._set_active_doc(entry)
+        else:
+            self.selected_pdf = resolved
+            self._update_selected_pdf_widgets()
+
+    def set_selected_pdf(self, path):
+        self.selected_pdf = Path(path).expanduser().resolve()
+        self._update_selected_pdf_widgets()
+        self._sync_selection_to_path(self.selected_pdf)
         self.write_log(f"Выбран документ: {self.selected_pdf}")
+
+    def clear_main_documents(self):
+        if hasattr(self, "doc_list"):
+            self.doc_list.blockSignals(True)
+            self.doc_list.setRowCount(0)
+            self.doc_list.blockSignals(False)
+        self.documents = []
+        self._active_doc_id = None
+        self.selected_pdf = None
+        self.fixed_pdf = None
+        if hasattr(self, "save_fixed_btn"):
+            self.save_fixed_btn.setEnabled(False)
+        if hasattr(self, "selected_pdf_label"):
+            self.selected_pdf_label.setText("Документ не выбран")
+        self._update_document_count()
+        self.write_log("Список документов очищен")
 
     def clear_main_pdf(self):
         self.selected_pdf = None
         if hasattr(self, "selected_pdf_label"):
             self.selected_pdf_label.setText("Документ не выбран")
         self.write_log("Выбор документа очищен")
+
+    def open_hotfix_for_selected(self):
+        self.open_selected_page("HotFix · Восстановление")
 
     def open_selected_page(self, name):
         if not self.selected_pdf or not self.selected_pdf.exists():
@@ -826,7 +1041,12 @@ class MainWindow(QMainWindow):
     def choose_repair_pdf(self):
         path,_=QFileDialog.getOpenFileName(self,"Выбрать PDF для HotFix","","PDF (*.pdf)")
         if path:
-            self.set_selected_pdf(path)
+            self.add_documents([path])
+            entry = self._find_document_by_path(path)
+            if entry is not None:
+                self._set_active_doc(entry)
+            else:
+                self.set_selected_pdf(path)
             self.repair_source_label.setText(str(self.selected_pdf))
 
     def _batch_page(self):
@@ -1000,9 +1220,11 @@ class MainWindow(QMainWindow):
             self.show_page("Главная")
             return
         dialog = StampEditorDialog(self, self.selected_pdf)
-        if dialog.exec() == QDialog.Accepted and dialog.saved_path:
-            self.set_selected_pdf(dialog.saved_path)
+        result = dialog.exec()
+        if result == QDialog.Accepted and dialog.saved_path:
+            self._complete_document_step(dialog.saved_path, "stamp")
             self.write_log(f"Штампованный PDF сохранён: {dialog.saved_path}")
+        self.show_page("Главная")
 
     def _watermark_page(self):
         p=QWidget(); l=QVBoxLayout(p)
@@ -1121,14 +1343,16 @@ class MainWindow(QMainWindow):
         out,_=QFileDialog.getSaveFileName(self,"Сохранить исправленный PDF",str(default),"PDF (*.pdf)")
         if not out:
             return
+        if not out.lower().endswith(".pdf"):
+            out += ".pdf"
         try:
             shutil.copy2(self.fixed_pdf,out)
             _remove_fixed_copy(Path(out), self.selected_pdf)
-            self.set_selected_pdf(out)
+            self._complete_document_step(out, "hotfix")
             self.history.add("Сохранение после HotFix",str(self.fixed_pdf),out)
             self.write_log(f"Исправленный PDF сохранён: {out}")
-            self.show_page("Штамп")
-            QMessageBox.information(self,"PDFTools","Исправленный документ сохранён и открыт в разделе «Штамп».")
+            self.show_page("Главная")
+            QMessageBox.information(self,"PDFTools","Исправленный документ сохранён. Возврат на главную страницу.")
         except Exception as exc:
             QMessageBox.critical(self,"Ошибка сохранения",str(exc))
 
