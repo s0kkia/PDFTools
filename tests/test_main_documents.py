@@ -37,6 +37,9 @@ def test_documents_queue_add_select_hotfix_stamp_and_clear(qapp, tmp_path, monke
     folder = tmp_path / "folder"
     folder.mkdir()
     d = _make_pdf(folder / "d.pdf")
+    nested = folder / "nested"
+    nested.mkdir()
+    nested_pdf = _make_pdf(nested / "nested.pdf")
     (folder / "note.txt").write_text("x")
 
     assert window.add_documents([a, b]) == 2
@@ -57,6 +60,7 @@ def test_documents_queue_add_select_hotfix_stamp_and_clear(qapp, tmp_path, monke
     window.choose_main_folder()
     assert len(window.documents) == 3
     assert window._find_document_by_path(d) is not None
+    assert window._find_document_by_path(nested_pdf) is None
     assert window.selected_pdf == d.resolve()
     assert window.doc_list.currentRow() == 2
 
@@ -228,4 +232,44 @@ def test_hotfix_unique_names_and_save_as(qapp, tmp_path, monkeypatch):
     assert not window.save_fixed_btn.isEnabled()
     assert not window.save_fixed_as_btn.isEnabled()
 
+    window.close()
+
+
+def test_hotfix_completion_focuses_save_button(qapp, tmp_path, monkeypatch):
+    window = MainWindow()
+    source = _make_pdf(tmp_path / "focus.pdf")
+    window.add_documents([source])
+    window.show_page("HotFix · Восстановление")
+    qapp.processEvents()
+
+    fixed = tmp_path / "focus_fixed.pdf"
+    fixed.write_bytes(b"%PDF-1.4 fixed")
+    monkeypatch.setattr(app_module, "repair_file", lambda path: type(
+        "Result", (), {"src": path, "ok": True, "method": "test", "pages": 1,
+                        "out_path": fixed, "log": []}
+    )())
+    monkeypatch.setattr(
+        app_module.QMessageBox, "information",
+        staticmethod(lambda *args, **kwargs: None),
+    )
+
+    window.run_repair()
+    qapp.processEvents()
+
+    assert window.save_fixed_btn.objectName() == "Primary"
+    assert window.start_hotfix_btn.objectName() == ""
+    assert window.save_fixed_btn.styleSheet().startswith("background-color: #356fe5")
+    assert window.start_hotfix_btn.styleSheet() == ""
+    assert window.focusWidget() is window.save_fixed_btn
+
+    # Opening HotFix again starts a new operation: the Start button is blue,
+    # the save button is disabled and no longer highlighted.
+    window.show_page("HotFix · Восстановление")
+    qapp.processEvents()
+    assert window.start_hotfix_btn.objectName() == "Primary"
+    assert window.save_fixed_btn.objectName() == ""
+    assert window.start_hotfix_btn.styleSheet().startswith("background-color: #356fe5")
+    assert window.save_fixed_btn.styleSheet() == ""
+    assert not window.save_fixed_btn.isEnabled()
+    assert window.focusWidget() is window.start_hotfix_btn
     window.close()

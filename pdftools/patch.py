@@ -648,11 +648,7 @@ def _patch_app():
             )
             return
 
-        self.fixed_pdf = None
-        self.save_fixed_btn.setEnabled(False)
-        if hasattr(self, "save_fixed_as_btn"):
-            self.save_fixed_as_btn.setEnabled(False)
-        self.repair_table.setRowCount(0)
+        self._reset_repair_result()
         worker = _RepairWorker(self.selected_pdf)
         self._repair_worker = worker
         plaque = _plaque_for(self)
@@ -664,47 +660,9 @@ def _patch_app():
                 plaque.stop()
             except RuntimeError:
                 pass
-            if exc is not None:
-                QMessageBox.critical(self, "HotFix", str(exc))
-                return
-            row = self.repair_table.rowCount()
-            self.repair_table.insertRow(row)
-            values = [
-                str(result.src),
-                "OK" if result.ok else "FAIL",
-                str(result.method),
-                str(result.pages) if result.pages else "—",
-                str(result.out_path) if result.out_path else "—",
-            ]
-            for column, value in enumerate(values):
-                from PySide6.QtWidgets import QTableWidgetItem
-                self.repair_table.setItem(row, column, QTableWidgetItem(value))
-
-            self.history.add(
-                "HotFix",
-                str(result.src),
-                str(result.out_path) if result.out_path else "",
-                "OK" if result.ok else "FAIL",
-                " | ".join(result.log),
-            )
-            self.write_log(
-                f"{values[1]} · {self.selected_pdf} · {result.method}"
-            )
-
-            if result.ok and result.out_path:
-                self.fixed_pdf = Path(result.out_path)
-                self.save_fixed_btn.setEnabled(True)
-                if hasattr(self, "save_fixed_as_btn"):
-                    self.save_fixed_as_btn.setEnabled(True)
-                QMessageBox.information(
-                    self, "HotFix",
-                    "Восстановление завершено. Нажмите «Сохранить исправленный PDF» — файл сохранится рядом с исходным, после чего откроется главная страница.",
-                )
-            else:
-                QMessageBox.warning(
-                    self, "HotFix",
-                    "Не удалось восстановить документ. Подробности находятся в журнале.",
-                )
+            # Use the same result handling as the synchronous path so the
+            # HotFix action button and focus are updated in the packaged app.
+            self._apply_repair_result(result, exc)
 
         worker.finished_result.connect(on_finished)
         try:
@@ -800,28 +758,23 @@ def _patch_app():
             getattr(self, "placement_active", False)
             and getattr(self, "current_stamp_path", None)
             and getattr(self, "ghost_item", None) is not None
+            and self.ghost_item.isVisible()
         ):
             return
 
         page_rect = self.scene.sceneRect()
-        ghost_rect = self.ghost_item.sceneBoundingRect()
-        x_scene = scene_pos.x() - ghost_rect.width() / 2.0
-        y_scene = scene_pos.y() - ghost_rect.height() / 2.0
-        x_scene = max(
-            0.0,
-            min(x_scene, page_rect.width() - ghost_rect.width()),
-        )
-        y_scene = max(
-            0.0,
-            min(y_scene, page_rect.height() - ghost_rect.height()),
-        )
-        width_scene = ghost_rect.width()
-
+        if not page_rect.contains(scene_pos):
+            self.status_label.setText(
+                "Штамп можно установить только в границах листа."
+            )
+            return
+        rect = self._ghost_rect_at(scene_pos)
+        self.ghost_item.setPos(rect.topLeft())
         placement = {
             "path": str(self.current_stamp_path),
-            "x": x_scene / self.render_scale,
-            "y": y_scene / self.render_scale,
-            "width": width_scene / self.render_scale,
+            "x": rect.x() / self.render_scale,
+            "y": rect.y() / self.render_scale,
+            "width": rect.width() / self.render_scale,
         }
         self.placements.setdefault(self.page_index, []).append(placement)
         self._undo_stack = getattr(self, "_undo_stack", [])

@@ -4,7 +4,7 @@ import shutil
 import os
 import random
 from pathlib import Path
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QPointF, QTimer
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QPointF, QRectF, QTimer
 from PySide6.QtGui import QPixmap, QImage, QIcon, QPainter, QColor, QFont, QTransform
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QHeaderView, QPlainTextEdit, QProgressBar, QMessageBox, QLineEdit, QComboBox,
     QFormLayout, QGroupBox, QInputDialog, QDialog, QDialogButtonBox,
     QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QGraphicsItem, QListWidget, QListWidgetItem,
-    QSplitter, QToolButton, QAbstractItemView
+    QSizePolicy, QSplitter, QToolButton, QAbstractItemView
 )
 from pdftools import __version__
 from pdftools.core.repair import repair_file
@@ -234,10 +234,91 @@ class UpdateDialog(QDialog):
         QApplication.quit()
 
 
+class MarqueeLabel(QLabel):
+    """Single-line cell label that scrolls its text when it does not fit."""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self._offset = 0
+        self._gap = 48
+        self._timer = QTimer(self)
+        self._timer.setInterval(30)
+        self._timer.timeout.connect(self._advance)
+        self.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self.setTextInteractionFlags(Qt.NoTextInteraction)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setStyleSheet("background: transparent; border: none; padding: 0px; color: #e8eaf0;")
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
+
+    def _available_width(self):
+        return max(0, self.width() - 8)
+
+    def _text_width(self):
+        return self.fontMetrics().horizontalAdvance(self.text())
+
+    def _sync_animation(self):
+        if self._text_width() > self._available_width():
+            if self.isVisible() and not self._timer.isActive():
+                self._offset = 0
+                self._timer.start()
+        else:
+            self._timer.stop()
+            self._offset = 0
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_animation()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_animation()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _advance(self):
+        if not self.isVisible():
+            self._timer.stop()
+            return
+        text_width = self._text_width()
+        if text_width <= self._available_width():
+            self._timer.stop()
+            self._offset = 0
+            self.update()
+            return
+        self._offset += 1
+        if self._offset >= text_width + self._gap:
+            self._offset = 0
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        painter.setPen(QColor("#e8eaf0"))
+        metrics = self.fontMetrics()
+        y = (self.height() + metrics.ascent() - metrics.descent()) // 2
+        text = self.text()
+        text_width = metrics.horizontalAdvance(text)
+        if text_width <= self._available_width():
+            painter.drawText(4, y, text)
+            return
+        x = 4 - self._offset
+        painter.drawText(x, y, text)
+        painter.drawText(x + text_width + self._gap, y, text)
+
+
 class StampGraphicsView(QGraphicsView):
     mouse_scene_moved = Signal(QPointF)
     mouse_scene_clicked = Signal(QPointF)
     wheel_zoom = Signal(int)
+    resized = Signal()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.resized.emit()
 
     def mouseMoveEvent(self, event):
         self.mouse_scene_moved.emit(self.mapToScene(event.position().toPoint()))
@@ -261,6 +342,10 @@ class StampGraphicsView(QGraphicsView):
 
 class StampEditorDialog(QDialog):
     """Interactive PDF stamp placement editor with movable stamp and stamp library."""
+    _A2_SHORT_SIDE = 420.0 / 25.4 * 72.0
+    _A2_LONG_SIDE = 594.0 / 25.4 * 72.0
+    _A2_AREA = _A2_SHORT_SIDE * _A2_LONG_SIDE
+
     def __init__(self, parent, pdf_path: Path):
         super().__init__(parent)
         self.setWindowTitle("PDFTools — Простановка штампа")
@@ -277,6 +362,8 @@ class StampEditorDialog(QDialog):
         self.last_cursor_pos = QPointF(80, 80)
         self.placement_active = False
         self.undo_state = None
+        self._page_is_large_nonstandard = False
+        self._page_is_larger_than_a2 = False
         self.stamp_dir = data_dir("stamps")
         self.stamp_dir.mkdir(parents=True, exist_ok=True)
         self._build_ui()
@@ -334,6 +421,7 @@ class StampEditorDialog(QDialog):
         self.view.mouse_scene_moved.connect(self.move_ghost)
         self.view.mouse_scene_clicked.connect(self.commit_stamp_at)
         self.view.wheel_zoom.connect(self.zoom_with_wheel)
+        self.view.resized.connect(self._schedule_fit_page)
         self.view.setMouseTracking(True)
         self.view.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.view.setDragMode(QGraphicsView.NoDrag)
@@ -367,6 +455,85 @@ class StampEditorDialog(QDialog):
         self.status_label = QLabel("Выберите штамп справа. Он будет следовать за курсором; щёлкните для размещения на странице.")
         root.addWidget(self.status_label)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._schedule_fit_page()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._schedule_fit_page()
+
+    def _schedule_fit_page(self):
+        if self.doc is not None:
+            QTimer.singleShot(0, self._fit_page_to_view)
+
+    @staticmethod
+    def _is_large_nonstandard_page(page):
+        width = float(page.rect.width)
+        height = float(page.rect.height)
+        short_side, long_side = sorted((width, height))
+        # A3 is the largest common office format. Anything larger or very
+        # elongated is treated as a large non-standard sheet.
+        return long_side > 1191.0 * 1.05 or short_side > 842.0 * 1.05 or (
+            short_side > 0 and long_side / short_side > 2.4
+        )
+
+    @classmethod
+    def _is_larger_than_a2_page(cls, page):
+        width = float(page.rect.width)
+        height = float(page.rect.height)
+        # Ignore sub-1% rounding of exact A2 pages; anything visibly larger
+        # (A1, A0, oversized drawings) gets the A2-scale lower-right view.
+        return width * height > cls._A2_AREA * 1.01
+
+    @classmethod
+    def _a2_reference_size(cls, width, height):
+        if width >= height:
+            return cls._A2_LONG_SIDE, cls._A2_SHORT_SIDE
+        return cls._A2_SHORT_SIDE, cls._A2_LONG_SIDE
+
+    def _fit_page_to_view(self):
+        if not self.doc:
+            return
+        scene_rect = self.scene.sceneRect()
+        if scene_rect.isEmpty() or not self.view.viewport().isVisible():
+            return
+        zoom = float(self.zoom_combo.currentText().replace("%", "")) / 100.0
+        self.view.resetTransform()
+        if self._page_is_larger_than_a2:
+            # Show larger-than-A2 sheets at the same on-screen scale as a
+            # fitted A2 sheet (taking page orientation into account), focused
+            # on the lower-right corner where stamps/signatures are placed.
+            ref_width, ref_height = self._a2_reference_size(
+                scene_rect.width(), scene_rect.height()
+            )
+            viewport = self.view.maximumViewportSize()
+            # Page pixmaps are rendered at 1.25 * zoom scene units per point,
+            # so a constant view scale makes the zoom selector scale from the
+            # A2 baseline without shrinking huge sheets to fit the window.
+            base_scale = min(
+                viewport.width() / (ref_width * 1.25),
+                viewport.height() / (ref_height * 1.25),
+            )
+            if base_scale > 0:
+                self.view.scale(base_scale, base_scale)
+            self.view.centerOn(scene_rect.bottomRight())
+            self.view.viewport().update()
+            return
+
+        self.view.setAlignment(Qt.AlignCenter)
+        self.view.fitInView(scene_rect, Qt.KeepAspectRatio)
+        if abs(zoom - 1.0) > 1e-6:
+            self.view.scale(zoom, zoom)
+        # Standard sheets stay centered. For large non-standard sheets up to
+        # A2 that no longer fit at 125%+, anchor the view to the lower-right
+        # corner of the sheet, where stamps/signatures are normally placed.
+        if zoom > 1.0 and self._page_is_large_nonstandard:
+            self.view.centerOn(scene_rect.bottomRight())
+        else:
+            self.view.centerOn(scene_rect.center())
+        self.view.viewport().update()
+
     def _load_document(self):
         try:
             import pymupdf
@@ -393,13 +560,16 @@ class StampEditorDialog(QDialog):
             zoom = float(self.zoom_combo.currentText().replace("%", "")) / 100
             self.render_scale = 1.25 * zoom
             page = self.doc.load_page(self.page_index)
+            self._page_is_large_nonstandard = self._is_large_nonstandard_page(page)
+            self._page_is_larger_than_a2 = self._is_larger_than_a2_page(page)
             pix = page.get_pixmap(matrix=__import__("pymupdf").Matrix(self.render_scale, self.render_scale), alpha=False)
             image = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
             page_item = self.scene.addPixmap(QPixmap.fromImage(image))
             page_item.setZValue(0)
             self.scene.setSceneRect(page_item.boundingRect())
+            page_rect = self.scene.sceneRect()
 
-            # Restore already placed stamps on this page.
+            # Restore already placed stamps on this page, clamped to the sheet.
             for placement in self.placements.get(self.page_index, []):
                 stamp_pix = QPixmap(str(placement["path"]))
                 if stamp_pix.isNull():
@@ -407,13 +577,12 @@ class StampEditorDialog(QDialog):
                 item = QGraphicsPixmapItem(stamp_pix)
                 item.setZValue(5)
                 item.setAcceptedMouseButtons(Qt.NoButton)
-                item.setScale(placement["width"] * self.render_scale / max(1, stamp_pix.width()))
-                item.setPos(placement["x"] * self.render_scale, placement["y"] * self.render_scale)
+                rect = self._placement_scene_rect(stamp_pix, placement, page_rect)
+                item.setScale(rect.width() / max(1, stamp_pix.width()))
+                item.setPos(rect.topLeft())
                 self.scene.addItem(item)
 
-            self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
-            if abs(zoom - 1.0) > 1e-6:
-                self.view.scale(zoom, zoom)
+            self._fit_page_to_view()
             self.prev_btn.setEnabled(self.page_index > 0)
             self.next_btn.setEnabled(self.page_index < self.doc.page_count - 1)
             self.page_combo.blockSignals(True)
@@ -438,11 +607,50 @@ class StampEditorDialog(QDialog):
         if next_idx != idx:
             self.zoom_combo.setCurrentIndex(next_idx)
 
+    def _placement_scene_rect(self, stamp_pix, placement, page_rect):
+        """Return a stamp rectangle in scene coordinates clamped to the page."""
+        width = max(1.0, float(placement["width"])) * self.render_scale
+        height = width * stamp_pix.height() / max(1, stamp_pix.width())
+        factor = min(
+            1.0,
+            page_rect.width() / max(width, 1e-6),
+            page_rect.height() / max(height, 1e-6),
+        )
+        width *= factor
+        height *= factor
+        x = float(placement["x"]) * self.render_scale
+        y = float(placement["y"]) * self.render_scale
+        x = max(page_rect.left(), min(x, page_rect.right() - width))
+        y = max(page_rect.top(), min(y, page_rect.bottom() - height))
+        return QRectF(x, y, width, height)
+
+    def _ghost_rect_at(self, scene_pos):
+        """Place the ghost under the cursor, keeping it fully inside the sheet."""
+        page_rect = self.scene.sceneRect()
+        pix = self.ghost_item.pixmap()
+        scale = self.ghost_item.scale()
+        width = max(1e-6, pix.width() * scale)
+        height = max(1e-6, pix.height() * scale)
+        factor = min(
+            1.0,
+            page_rect.width() / width,
+            page_rect.height() / height,
+        )
+        if factor < 1.0:
+            self.ghost_item.setScale(scale * factor)
+            width *= factor
+            height *= factor
+        x = scene_pos.x() - width / 2.0
+        y = scene_pos.y() - height / 2.0
+        x = max(page_rect.left(), min(x, page_rect.right() - width))
+        y = max(page_rect.top(), min(y, page_rect.bottom() - height))
+        return QRectF(x, y, width, height)
+
     def move_ghost(self, scene_pos):
         self.last_cursor_pos = scene_pos
         if self.ghost_item and self.placement_active:
-            self.ghost_item.setPos(scene_pos.x() - self.ghost_item.boundingRect().width() * self.ghost_item.scale()/2,
-                                   scene_pos.y() - self.ghost_item.boundingRect().height() * self.ghost_item.scale()/2)
+            rect = self._ghost_rect_at(scene_pos)
+            self.ghost_item.setPos(rect.topLeft())
 
     def _create_ghost(self):
         if not self.current_stamp_path:
@@ -459,23 +667,31 @@ class StampEditorDialog(QDialog):
         self.move_ghost(self.last_cursor_pos)
 
     def commit_stamp_at(self, scene_pos):
-        if not self.placement_active or not self.current_stamp_path or not self.ghost_item:
+        if (
+            not self.placement_active
+            or not self.current_stamp_path
+            or not self.ghost_item
+            or not self.ghost_item.isVisible()
+        ):
             return
         page_rect = self.scene.sceneRect()
-        ghost_rect = self.ghost_item.sceneBoundingRect()
-        # Position is based on the center of the ghost under the cursor.
-        x_scene = scene_pos.x() - ghost_rect.width()/2
-        y_scene = scene_pos.y() - ghost_rect.height()/2
-        x_scene = max(0, min(x_scene, page_rect.width() - ghost_rect.width()))
-        y_scene = max(0, min(y_scene, page_rect.height() - ghost_rect.height()))
-        width_scene = ghost_rect.width()
+        if not page_rect.contains(scene_pos):
+            self.status_label.setText(
+                "Штамп можно установить только в границах листа."
+            )
+            return
+        rect = self._ghost_rect_at(scene_pos)
+        self.ghost_item.setPos(rect.topLeft())
+        width_scene = rect.width()
         placement = {
             "path": str(self.current_stamp_path),
-            "x": x_scene / self.render_scale,
-            "y": y_scene / self.render_scale,
+            "x": rect.x() / self.render_scale,
+            "y": rect.y() / self.render_scale,
             "width": width_scene / self.render_scale,
         }
         self.placements.setdefault(self.page_index, []).append(placement)
+        self._undo_stack = getattr(self, "_undo_stack", [])
+        self._undo_stack.append((self.page_index, placement))
         self.undo_state = (self.page_index, placement)
         self.stamp_item = None
 
@@ -597,12 +813,28 @@ class StampEditorDialog(QDialog):
         try:
             for page_index, placements in self.placements.items():
                 page = out_doc.load_page(page_index)
+                page_rect = page.rect
                 for placement in placements:
-                    x, y, width = placement["x"], placement["y"], placement["width"]
                     stamp_pix = QPixmap(placement["path"])
                     if stamp_pix.isNull():
                         raise FileNotFoundError(f"Не найден штамп: {placement['path']}")
+                    x, y, width = (
+                        float(placement["x"]),
+                        float(placement["y"]),
+                        max(1.0, float(placement["width"])),
+                    )
                     height = width * stamp_pix.height() / max(1, stamp_pix.width())
+                    # Keep every saved stamp strictly inside the visible sheet,
+                    # even if the placement coordinates came from an older build.
+                    factor = min(
+                        1.0,
+                        page_rect.width / max(width, 1e-6),
+                        page_rect.height / max(height, 1e-6),
+                    )
+                    width *= factor
+                    height *= factor
+                    x = max(0.0, min(x, page_rect.width - width))
+                    y = max(0.0, min(y, page_rect.height - height))
                     # Координаты размещения сняты с отрисованной (визуально повёрнутой)
                     # страницы. При сохранении переводим их обратно в PDF-координаты
                     # и компенсируем /Rotate, чтобы печать не становилась боком.
@@ -831,8 +1063,14 @@ class MainWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(self, "Выбрать папку с PDF-документами")
         if not folder:
             return
+        # Selecting a folder on the main page must only include files from
+        # that folder, not PDFs located in nested folders.
         paths = sorted(
-            (str(path) for path in Path(folder).rglob("*") if path.is_file() and path.suffix.lower() == ".pdf"),
+            (
+                str(path)
+                for path in Path(folder).iterdir()
+                if path.is_file() and path.suffix.lower() == ".pdf"
+            ),
             key=str.lower,
         )
         if not paths:
@@ -1011,6 +1249,34 @@ class MainWindow(QMainWindow):
             self.save_fixed_btn.setEnabled(False)
         if hasattr(self, "save_fixed_as_btn"):
             self.save_fixed_as_btn.setEnabled(False)
+        self._set_hotfix_primary_button("start")
+
+    def _set_hotfix_primary_button(self, button_name):
+        """Apply the HotFix primary style explicitly to exactly one button."""
+        start = getattr(self, "start_hotfix_btn", None)
+        save = getattr(self, "save_fixed_btn", None)
+        if start is None or save is None:
+            return
+        normal_style = ""
+        primary_style = (
+            "background-color: #356fe5; color: white; border: none; "
+            "font-weight: 600;"
+        )
+        start.setObjectName("Primary" if button_name == "start" else "")
+        save.setObjectName("Primary" if button_name == "save" else "")
+        start.setStyleSheet(primary_style if button_name == "start" else normal_style)
+        save.setStyleSheet(primary_style if button_name == "save" else normal_style)
+        start.setProperty("hotfixPrimary", button_name == "start")
+        save.setProperty("hotfixPrimary", button_name == "save")
+        start.update()
+        save.update()
+
+    def _reset_hotfix_page_state(self):
+        """Return HotFix controls to their initial state when opening the page."""
+        self._reset_repair_result()
+        if hasattr(self, "start_hotfix_btn"):
+            self.start_hotfix_btn.setEnabled(True)
+            self.start_hotfix_btn.setFocus()
 
     def _set_active_doc(self, entry):
         changed = self._active_doc_id != entry["id"]
@@ -1143,11 +1409,20 @@ class MainWindow(QMainWindow):
         self.repair_source_label.setWordWrap(True)
         l.addWidget(self.repair_source_label)
         self.repair_table=QTableWidget(0,5); self.repair_table.setHorizontalHeaderLabels(["Файл","Статус","Метод","Страниц","Результат"])
-        self.repair_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        repair_header = self.repair_table.horizontalHeader()
+        repair_header.setMinimumSectionSize(60)
+        repair_header.setSectionResizeMode(0, QHeaderView.Stretch)
+        repair_header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        repair_header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        repair_header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        repair_header.setSectionResizeMode(4, QHeaderView.Stretch)
+        self.repair_table.setWordWrap(False)
+        self.repair_table.verticalHeader().setDefaultSectionSize(32)
         l.addWidget(self.repair_table)
         row=QHBoxLayout()
         add=QPushButton("Выбрать другой PDF"); add.clicked.connect(self.choose_repair_pdf)
         start=QPushButton("Начать HotFix"); start.setObjectName("Primary"); start.clicked.connect(self.run_repair)
+        self.start_hotfix_btn = start
         self.save_fixed_as_btn=QPushButton("Сохранить как…")
         self.save_fixed_as_btn.setEnabled(False)
         self.save_fixed_as_btn.clicked.connect(self.save_fixed_as)
@@ -1406,6 +1681,7 @@ class MainWindow(QMainWindow):
                 if widget is not None and (attr != "compare_a" or not widget.text()):
                     widget.setText(str(self.selected_pdf))
         if name=="HotFix · Восстановление":
+            self._reset_hotfix_page_state()
             if self.selected_pdf:
                 self.repair_source_label.setText(str(self.selected_pdf))
             else:
@@ -1430,39 +1706,80 @@ class MainWindow(QMainWindow):
 
     def add_folder(self, table):
         folder=QFileDialog.getExistingDirectory(self,"Выбрать папку")
-        if folder: self._add_paths(table,[str(p) for p in Path(folder).rglob("*.pdf")])
+        if folder: self._add_paths(table,[str(p) for p in Path(folder).iterdir() if p.is_file() and p.suffix.lower() == ".pdf"])
 
     def _add_paths(self, table, paths):
         for path in paths:
             row=table.rowCount(); table.insertRow(row); table.setItem(row,0,QTableWidgetItem(path))
             for col in range(1,5): table.setItem(row,col,QTableWidgetItem("Ожидает"))
 
+    def _apply_repair_result(self, result, error=None):
+        """Show the repair outcome and keep exactly the relevant action highlighted."""
+        if error is not None:
+            QMessageBox.critical(self, "HotFix", str(error))
+            return
+        row = self.repair_table.rowCount()
+        self.repair_table.insertRow(row)
+        values = [
+            str(result.src),
+            "OK" if result.ok else "FAIL",
+            str(result.method),
+            str(result.pages) if result.pages else "—",
+            str(result.out_path) if result.out_path else "—",
+        ]
+        for column, value in enumerate(values):
+            # Column 4 is painted by MarqueeLabel; keeping text in the item as
+            # well would draw a second clipped copy underneath the label.
+            item = QTableWidgetItem("" if column == 4 else value)
+            item.setToolTip(value)
+            if column == 4:
+                item.setData(Qt.UserRole, value)
+            self.repair_table.setItem(row, column, item)
+        result_label = MarqueeLabel(values[4])
+        result_label.setToolTip(values[4])
+        self.repair_table.setCellWidget(row, 4, result_label)
+        self.history.add(
+            "HotFix",
+            str(result.src),
+            str(result.out_path) if result.out_path else "",
+            "OK" if result.ok else "FAIL",
+            " | ".join(result.log),
+        )
+        self.write_log(
+            f"{values[1]} · {self.selected_pdf} · {result.method}"
+        )
+        if result.ok and result.out_path:
+            self.fixed_pdf = Path(result.out_path)
+            self.save_fixed_btn.setEnabled(True)
+            if hasattr(self, "save_fixed_as_btn"):
+                self.save_fixed_as_btn.setEnabled(True)
+            self._set_hotfix_primary_button("save")
+            QMessageBox.information(
+                self,
+                "HotFix",
+                "Восстановление завершено. Нажмите «Сохранить исправленный PDF» — файл сохранится рядом с исходным, после чего откроется главная страница.",
+            )
+            self.activateWindow()
+            self.raise_()
+            self.save_fixed_btn.setFocus(Qt.OtherFocusReason)
+        else:
+            QMessageBox.warning(
+                self,
+                "HotFix",
+                "Не удалось восстановить документ. Подробности находятся в журнале.",
+            )
+
     def run_repair(self):
         if not self.selected_pdf or not self.selected_pdf.exists():
-            QMessageBox.information(self,"HotFix","Сначала выберите PDF на главной странице.")
+            QMessageBox.information(self, "HotFix", "Сначала выберите PDF на главной странице.")
             return
-        self.fixed_pdf = None
-        self.save_fixed_btn.setEnabled(False)
-        if hasattr(self, "save_fixed_as_btn"):
-            self.save_fixed_as_btn.setEnabled(False)
-        self.repair_table.setRowCount(0)
+        self._reset_repair_result()
         try:
-            result=repair_file(self.selected_pdf)
-            row=self.repair_table.rowCount(); self.repair_table.insertRow(row)
-            vals=[str(result.src),"OK" if result.ok else "FAIL",result.method,str(result.pages or "—"),str(result.out_path or "—")]
-            for c,v in enumerate(vals): self.repair_table.setItem(row,c,QTableWidgetItem(v))
-            self.history.add("HotFix",str(result.src),str(result.out_path or ""), "OK" if result.ok else "FAIL", " | ".join(result.log))
-            self.write_log(f"{vals[1]} · {self.selected_pdf} · {result.method}")
-            if result.ok and result.out_path:
-                self.fixed_pdf = Path(result.out_path)
-                self.save_fixed_btn.setEnabled(True)
-                if hasattr(self, "save_fixed_as_btn"):
-                    self.save_fixed_as_btn.setEnabled(True)
-                QMessageBox.information(self,"HotFix","Восстановление завершено. Нажмите «Сохранить исправленный PDF» — файл сохранится рядом с исходным, после чего откроется главная страница.")
-            else:
-                QMessageBox.warning(self,"HotFix","Не удалось восстановить документ. Подробности находятся в журнале.")
+            result = repair_file(self.selected_pdf)
         except Exception as exc:
-            QMessageBox.critical(self,"HotFix",str(exc))
+            self._apply_repair_result(None, exc)
+            return
+        self._apply_repair_result(result)
 
     def _save_fixed_to(self, out):
         fixed_path = self.fixed_pdf
