@@ -138,6 +138,8 @@ def test_packaged_hotfix_path_recolors_buttons_and_resets_on_reentry(tmp_path):
     env = os.environ.copy()
     env["PDFTOOLS_ROOT"] = str(ROOT)
     env["QT_QPA_PLATFORM"] = "offscreen"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     result = subprocess.run(
         [sys.executable, "-c", CHILD],
         cwd=ROOT,
